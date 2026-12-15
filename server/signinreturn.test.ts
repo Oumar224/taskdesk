@@ -420,3 +420,36 @@ test('a sign-in on the own address is handed out as its start link; others as th
     S.setSigninReturn(null);
   }
 });
+
+test('client metadata document: served on the sign-in address, client_id is its own address', async () => {
+  const srv = http.createServer(S.signinHandler({ host: HOST, port: 8444 }));
+  await new Promise<void>((r) => srv.listen(0, '127.0.0.1', r));
+  const port = (srv.address() as import('node:net').AddressInfo).port;
+  const get = (p: string) =>
+    new Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }>((resolve, reject) => {
+      http.get({ host: '127.0.0.1', port, path: p, agent: false, headers: { host: HOST } }, (res) => {
+        let body = '';
+        res.setEncoding('utf8');
+        res.on('data', (c) => (body += c));
+        res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+      }).on('error', reject);
+    });
+  try {
+    const r = await get('/oauth/client-metadata/td-alice/elevenlabs.json');
+    assert.equal(r.status, 200);
+    assert.match(String(r.headers['content-type']), /application\/json/);
+    assert.equal(r.headers['cache-control'], 'no-store');
+    const doc = JSON.parse(r.body);
+    assert.equal(doc.client_id, `https://${HOST}:8444/oauth/client-metadata/td-alice/elevenlabs.json`);
+    assert.deepEqual(doc.redirect_uris, [`https://${HOST}:8444/oauth/cb/td-alice/elevenlabs`]);
+    assert.equal(doc.client_name, 'Taskdesk');
+    assert.deepEqual(doc.grant_types, ['authorization_code', 'refresh_token']);
+    assert.deepEqual(doc.response_types, ['code']);
+    assert.equal(doc.token_endpoint_auth_method, 'none');
+    assert.equal((await get('/oauth/client-metadata/td-alice/a/b.json')).status, 404);
+    assert.equal((await get('/oauth/client-metadata/Bad!slug/elevenlabs.json')).status, 404);
+    assert.equal((await get('/oauth/client-metadata/%E0%A4%A/elevenlabs.json')).status, 404, 'malformed escape');
+  } finally {
+    srv.close();
+  }
+});

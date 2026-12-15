@@ -495,14 +495,14 @@ test('authServer: a lookup that got no answer is not kept; a server without meta
 })
 
 /** A service with OAuth discovery, client registration and the authorization-code grant (PKCE checked). */
-async function loginService() {
+async function loginService({ cimd = false } = {}) {
   const s = { registered: [], codes: new Map() }
   const srv = http.createServer((req, res) => {
     const json = (st, b) => res.writeHead(st, { 'content-type': 'application/json' }).end(JSON.stringify(b))
     const origin = `http://127.0.0.1:${srv.address().port}`
     // Like DigitalOcean: the resource it names is the origin, not the /mcp URL; tokens must be asked for it.
     if (req.url === '/.well-known/oauth-protected-resource/mcp') return json(200, { resource: origin, authorization_servers: [origin] })
-    if (req.url === '/.well-known/oauth-authorization-server') return json(200, { issuer: origin, token_endpoint: `${origin}/token`, authorization_endpoint: `${origin}/authorize`, registration_endpoint: `${origin}/register` })
+    if (req.url === '/.well-known/oauth-authorization-server') return json(200, { issuer: origin, token_endpoint: `${origin}/token`, authorization_endpoint: `${origin}/authorize`, ...(cimd ? { client_id_metadata_document_supported: true } : {}), registration_endpoint: `${origin}/register` })
     let body = ''
     req.on('data', d => (body += d))
     req.on('end', () => {
@@ -1212,5 +1212,37 @@ readline.createInterface({ input: process.stdin }).on('line', l => {
     assert.ok(pid3 > 0 && pid3 !== pid1, `expected a new process after idle stop, got pid=${pid3} (was ${pid1})`)
   } finally {
     await g.close()
+  }
+})
+
+test('gateway login --start --client-id: the document address is the client id, no registration', async () => {
+  const s = await loginService({ cimd: true })
+  const home = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'ckcimd-')))
+  const cdir = path.join(home, '.config', 'taskdesk')
+  fs.mkdirSync(cdir, { recursive: true })
+  fs.writeFileSync(path.join(cdir, 'connectors.json'), JSON.stringify({ connectors: { oa: { type: 'http', url: s.url } } }))
+  fs.writeFileSync(path.join(cdir, 'secrets.json'), JSON.stringify({ 'taskdesk': { TASKDESK_KIT_GATEWAY_TOKEN: TOKEN } }))
+  fs.writeFileSync(path.join(cdir, 'gateway.json'), JSON.stringify({ person: 'alice', port: 7392 }))
+  const env = { ...process.env, HOME: home, TASKDESK_KIT_SECRETS: 'file' }
+  delete env.TASKDESK_KIT_HOME
+  const kit = args => new Promise(resolve => {
+    const p = require_spawn(process.execPath, [BIN, ...args], { env })
+    let out = ''
+    p.stdout.on('data', d => (out += d))
+    p.stderr.on('data', d => (out += d))
+    p.on('exit', status => resolve({ status, out }))
+  })
+  try {
+    const redirect = 'https://taskdesk.example.com:8444/oauth/cb/alice/oa'
+    const doc = 'https://taskdesk.example.com:8444/oauth/client-metadata/alice/oa.json'
+    const st = await kit(['gateway', 'login', 'oa', '--start', '--redirect', redirect, '--client-id', doc])
+    assert.equal(st.status, 0, st.out)
+    const j = JSON.parse(st.out)
+    assert.equal(new URL(j.url).searchParams.get('client_id'), doc)
+    assert.equal(new URL(j.url).searchParams.get('redirect_uri'), redirect)
+    assert.deepEqual(s.registered, [], 'no client registered')
+  } finally {
+    await s.close()
+    fs.rmSync(home, { recursive: true, force: true })
   }
 })
